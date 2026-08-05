@@ -28,6 +28,27 @@ Auto-detect a running LiteLLM proxy, pull every model from `/v1/models`, and reg
 
 ---
 
+## 📌 About this fork
+
+This is a fork of the upstream
+[`opencode-litellm`](https://github.com/yuseferi/opencode-litellm) project.
+On top of upstream v0.7.0 it adds two things:
+
+- **Reasoning-effort variants** — reasoning models get their `reasoning_effort`
+  levels exposed as OpenCode model variants (the picker's thinking levels),
+  auto-detected from LiteLLM's `/v1/model/info` flags or set explicitly via
+  `reasoningEfforts`.
+- **Interleaved reasoning** — reasoning models get an `interleaved: { field:
+  "reasoning_content" }` entry by default, so the reasoning text streams
+  inline (opencode's standard `interleaved` schema).
+
+The changes here were written with heavy AI assistance and then reviewed,
+tested, and validated by me (the maintainer of this fork) before publishing.
+They are small and additive, but please review them yourself before trusting
+them in anything important. Issues and PRs are welcome.
+
+---
+
 ## ✨ Why this plugin?
 
 Maintaining a `models` block in `opencode.json` for every model your LiteLLM proxy exposes is a chore — every new entry in your `model_list` means a config edit, a restart, and a context-switch.
@@ -226,6 +247,59 @@ provider.
 > AI SDKs may silently fall back to chat-completions, in which case set
 > `responsesApiModels` to an empty list and fix the upstream LiteLLM
 > config instead (e.g. `use_responses_api: true` per model).
+
+
+### Reasoning effort presets (`variants`)
+
+Reasoning models often accept a discrete `reasoning_effort` level. The
+plugin exposes these as OpenCode model `variants` - the picker's "thinking
+level" presets - so you can flip a reasoning model between effort levels
+without editing config.
+
+By default the plugin reads each model's
+`supports_{low,medium,high,max}_reasoning_effort` flags from
+`/v1/model/info` and offers exactly the levels the upstream model
+declares. A model that only declares `high` gets a single `high` variant;
+one that declares all four gets the full set. If the proxy reports no
+effort flags at all, the plugin falls back to `["low", "medium", "high"]`.
+
+```jsonc
+{
+  "provider": {
+    "litellm": {
+      "options": {
+        // Optional: force these variants on every reasoning model,
+        // instead of auto-detecting from /v1/model/info flags.
+        "reasoningEfforts": ["low", "medium", "high", "max"]
+      }
+    }
+  }
+}
+```
+
+For models whose reasoning text streams through a dedicated field, the
+plugin emits `interleaved: { field: "reasoning_content" }` on every
+reasoning model by default, so the reasoning is streamed inline. This
+follows OpenCode's standard `interleaved` schema (`{ field }`).
+
+If your models emit reasoning under a different field, set
+`interleavedField`; set it to `false` to disable interleaved entirely:
+
+```jsonc
+{
+  "provider": {
+    "litellm": {
+      "options": {
+        // Optional: override the field, or disable with false.
+        "interleavedField": "reasoning_content"
+      }
+    }
+  }
+}
+```
+
+Both options are additive and never touch hand-curated entries in your
+`models` block.
 
 ### Authentication
 

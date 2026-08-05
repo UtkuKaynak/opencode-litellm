@@ -10,7 +10,7 @@ import {
   formatModelName,
   categorizeModel,
 } from '../utils/format-model-name'
-import type { LiteLLMModel, LiteLLMModelInfo } from '../types'
+import type { LiteLLMModel, LiteLLMModelInfo, ReasoningEffort } from '../types'
 
 const CHAT_PROVIDER_ID = 'litellm'
 // Covers the sequential 3 s health check plus the parallel 15 s
@@ -77,7 +77,68 @@ function enrichModel(model: LiteLLMModel, info: LiteLLMModelInfo): LiteLLMModel 
     supports_reasoning: model.supports_reasoning ?? info.supports_reasoning,
     supports_pdf_input: model.supports_pdf_input ?? info.supports_pdf_input,
     supports_audio_input: model.supports_audio_input ?? info.supports_audio_input,
+    supports_low_reasoning_effort: model.supports_low_reasoning_effort ?? info.supports_low_reasoning_effort,
+    supports_medium_reasoning_effort: model.supports_medium_reasoning_effort ?? info.supports_medium_reasoning_effort,
+    supports_high_reasoning_effort: model.supports_high_reasoning_effort ?? info.supports_high_reasoning_effort,
+    supports_max_reasoning_effort: model.supports_max_reasoning_effort ?? info.supports_max_reasoning_effort,
   }
+}
+
+/**
+ * Map of effort level → the LiteLLM capability flag that declares it.
+ * Used to auto-detect which variants a reasoning model should offer.
+ */
+const REASONING_EFFORT_FLAG: Record<ReasoningEffort, keyof LiteLLMModel> = {
+  low: 'supports_low_reasoning_effort',
+  medium: 'supports_medium_reasoning_effort',
+  high: 'supports_high_reasoning_effort',
+  max: 'supports_max_reasoning_effort',
+}
+
+const ALL_REASONING_EFFORTS: ReasoningEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'max',
+]
+
+/**
+ * Build the OpenCode `variants` map for a reasoning model: one entry per
+ * effort level, each carrying `{ reasoningEffort }`.
+ *
+ * - If `forcedEfforts` is set, use it verbatim (an explicit override for
+ *   proxies that don't publish per-model effort flags).
+ * - Otherwise read the model's `supports_*_reasoning_effort` flags. If the
+ *   proxy reported none (all undefined), fall back to low/medium/high.
+ */
+function buildVariants(
+  model: LiteLLMModel,
+  forcedEfforts?: ReasoningEffort[],
+): Record<string, { reasoningEffort: ReasoningEffort }> | undefined {
+  if (!model.supports_reasoning) return undefined
+
+  const efforts =
+    forcedEfforts && forcedEfforts.length > 0
+      ? forcedEfforts
+      : ALL_REASONING_EFFORTS.filter(
+          (effort) => model[REASONING_EFFORT_FLAG[effort]] === true,
+        )
+  // No flags reported by the proxy → use the common default set.
+  const list = efforts.length > 0 ? efforts : (['low', 'medium', 'high'] as ReasoningEffort[])
+
+  const variants: Record<string, { reasoningEffort: ReasoningEffort }> = {}
+  for (const effort of list) {
+    variants[effort] = { reasoningEffort: effort }
+  }
+  return variants
+}
+
+/**
+ * Options that shape how a discovered model becomes a config-level entry.
+ */
+export interface ConfigModelOptions {
+  reasoningEfforts?: ReasoningEffort[]
+  interleavedField?: string | false
 }
 
 /**
@@ -87,7 +148,10 @@ function enrichModel(model: LiteLLMModel, info: LiteLLMModelInfo): LiteLLMModel 
  * image, audio) — they can't be used as primary chat models and would
  * clutter the picker.
  */
-function toConfigModel(model: LiteLLMModel): Record<string, unknown> | null {
+function toConfigModel(
+  model: LiteLLMModel,
+  options: ConfigModelOptions = {},
+): Record<string, unknown> | null {
   const type = categorizeModel(model)
   if (type === 'embedding' || type === 'image' || type === 'audio') {
     return null
@@ -106,6 +170,16 @@ function toConfigModel(model: LiteLLMModel): Record<string, unknown> | null {
   }
   if (model.supports_reasoning) {
     entry.reasoning = true
+    const variants = buildVariants(model, options.reasoningEfforts)
+    if (variants && Object.keys(variants).length > 0) {
+      entry.variants = variants
+    }
+    if (options.interleavedField === false) {
+      // Explicitly disabled.
+    } else {
+      const field = options.interleavedField ?? 'reasoning_content'
+      entry.interleaved = { field }
+    }
   }
   if (model.supports_vision) {
     entry.attachment = true
@@ -244,6 +318,27 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
             return
           }
 
+          // Read reasoning-effort / interleaved shaping options once per
+          // provider. `reasoningEfforts` also accepts string values so a
+          // config typo degrades to "use the per-model flags" instead of
+          // breaking discovery.
+          const rawEfforts = options.reasoningEfforts
+          const configModelOptions: ConfigModelOptions = {
+            reasoningEfforts: Array.isArray(rawEfforts)
+              ? rawEfforts.filter(
+                  (e): e is ReasoningEffort =>
+                    typeof e === 'string' &&
+                    ['low', 'medium', 'high', 'max'].includes(e),
+                )
+              : undefined,
+            interleavedField:
+              options.interleavedField === false
+                ? false
+                : typeof options.interleavedField === 'string'
+                  ? options.interleavedField
+                  : undefined,
+          }
+
           if (!(await checkLiteLLMHealth(baseURL!, apiKey, customHeaders))) {
             console.warn(
               `[opencode-litellm] LiteLLM appears offline or unauthorized for provider "${providerId}" at ${baseURL}`,
@@ -303,7 +398,10 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
             if (models[model.id]) continue
             const info = infoByName?.get(model.id)
             if (infoByName && !info) unmatched.push(model.id)
-            const entry = toConfigModel(info ? enrichModel(model, info) : model)
+            const entry = toConfigModel(
+              info ? enrichModel(model, info) : model,
+              configModelOptions,
+            )
             if (!entry) {
               skipped++
               continue

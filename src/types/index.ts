@@ -32,6 +32,17 @@ export interface LiteLLMModel {
   supports_reasoning?: boolean
   supports_pdf_input?: boolean
   supports_audio_input?: boolean
+  /**
+   * Per-model reasoning-effort capability flags. Exposed by LiteLLM's
+   * `/v1/model/info` `model_info` block when the model accepts a
+   * `reasoning_effort` parameter at all; used to build the OpenCode
+   * `variants` map so the picker offers exactly the effort levels the
+   * upstream model understands.
+   */
+  supports_low_reasoning_effort?: boolean
+  supports_medium_reasoning_effort?: boolean
+  supports_high_reasoning_effort?: boolean
+  supports_max_reasoning_effort?: boolean
 }
 
 export interface LiteLLMModelsResponse {
@@ -58,6 +69,11 @@ export interface LiteLLMModelInfo {
   supports_reasoning?: boolean
   supports_pdf_input?: boolean
   supports_audio_input?: boolean
+  /** Per-model reasoning-effort capability flags - see {@link LiteLLMModel}. */
+  supports_low_reasoning_effort?: boolean
+  supports_medium_reasoning_effort?: boolean
+  supports_high_reasoning_effort?: boolean
+  supports_max_reasoning_effort?: boolean
 }
 
 /** A single entry returned by LiteLLM's `/v1/model/info` endpoint. */
@@ -80,6 +96,13 @@ export type ModelType = 'chat' | 'embedding' | 'image' | 'audio' | 'unknown'
  * - `responses` → `/v1/responses`        (gpt-5*, o-series with reasoning)
  */
 export type Transport = 'chat' | 'responses'
+
+/**
+ * The discrete reasoning-effort levels OpenCode surfaces as model
+ * `variants` (the picker's "thinking level" presets). Each level maps
+ * to a `reasoning_effort` value sent upstream on the next request.
+ */
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max'
 
 /**
  * User-facing routing override. Defaults to `'auto'`.
@@ -132,4 +155,32 @@ export interface LiteLLMOptions {
    * ```
    */
   customHeaders?: Record<string, string>
+  /**
+   * Reasoning-effort levels to expose as OpenCode model `variants` for
+   * every model that supports reasoning.
+   *
+   * When unset, the plugin reads each model's
+   * `supports_{low,medium,high,max}_reasoning_effort` flags from
+   * `/v1/model/info` and offers exactly the levels the upstream model
+   * declares - e.g. a model that only declares `high` gets a single
+   * `high` variant. If the proxy reports no effort flags at all, it
+   * falls back to `['low', 'medium', 'high']`.
+   *
+   * When set, the list is used verbatim for every reasoning model
+   * (hand-curated entries in `models` are still preserved untouched),
+   * which is useful when the proxy is older and does not publish the
+   * per-model flags. Example: `["low", "medium", "high"]`.
+   */
+  reasoningEfforts?: ReasoningEffort[]
+  /**
+   * Field name OpenCode should use to round-trip reasoning text for
+   * reasoning models. Follows opencode's standard `interleaved`
+   * schema: `{ field }` where field is `"reasoning"`,
+   * `"reasoning_content"` or `"reasoning_details"`.
+   *
+   * Defaults to `"reasoning_content"` (how LiteLLM surfaces reasoning
+   * text for DeepSeek, Qwen, GLM, ... over the OpenAI-compatible API).
+   * Set to `false` to disable interleaved entirely.
+   */
+  interleavedField?: string | false
 }
