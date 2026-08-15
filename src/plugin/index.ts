@@ -1,4 +1,4 @@
-import type { Plugin, PluginInput } from '@opencode-ai/plugin'
+import type { Config, Plugin, PluginInput } from '@opencode-ai/plugin'
 import {
   autoDetectLiteLLM,
   checkLiteLLMHealth,
@@ -6,11 +6,14 @@ import {
   discoverLiteLLMModels,
   normalizeBaseURL,
 } from '../utils/litellm-api'
-import {
-  formatModelName,
-  categorizeModel,
-} from '../utils/format-model-name'
 import type { LiteLLMModel, LiteLLMModelInfo, ReasoningEffort } from '../types'
+import {
+  buildModelV2,
+  CHAT_SDK_NPM,
+  pickTransport,
+  toConfigModel,
+  type TransportRouting,
+} from './build-model'
 
 const CHAT_PROVIDER_ID = 'litellm'
 // Covers the sequential 3 s health check plus the parallel 15 s
@@ -18,12 +21,20 @@ const CHAT_PROVIDER_ID = 'litellm'
 const DISCOVERY_TIMEOUT_MS = 20000
 
 /**
- * OpenCode invokes the `config` hook several times per run with a
- * cumulative config object. Track which model ids we already injected
- * per baseURL so repeat invocations can return early instead of
- * re-querying the proxy.
+ * Per-baseURL cache of the discovered-and-built config-model entries.
+ *
+ * OpenCode invokes the `config` hook several times per run — and each
+ * invocation can carry a freshly-parsed config object whose models map is
+ * empty again. Instead of re-querying the proxy on every invocation, the
+ * first run discovers and builds the entries, then repeat runs merge the
+ * cached entries into the new models map (still never overwriting
+ * user-curated ones). Per the README, adding models to LiteLLM requires an
+ * opencode restart anyway, so a process-lifetime cache is correct.
  */
-const injectedModelIds = new Map<string, Set<string>>()
+const discoveredModelCache = new Map<string, Map<string, Record<string, unknown>>>()
+
+/** A provider entry as it appears inside `config.provider`. */
+type ProviderLike = Record<string, unknown>
 
 /**
  * Helper to determine if a provider ID or its configured options indicate
@@ -60,6 +71,68 @@ function readCustomHeaders(
 }
 
 /**
+ * Read the routing policy, per-model overrides and reasoning/interleaved
+ * shaping options off a provider's `options` block. Values that a config
+ * typo turns into the wrong type degrade to `'auto'` (proxy-driven)
+ * instead of breaking discovery.
+ */
+function readDiscoveryOptions(
+  options: Record<string, unknown>,
+): {
+  routing: TransportRouting
+  reasoningEfforts?: ReasoningEffort[]
+  interleavedField?: string | false
+} {
+  const policy =
+    options.transport === 'chat' || options.transport === 'responses' || options.transport === 'auto'
+      ? options.transport
+      : 'auto'
+  const responsesApiModels = Array.isArray(options.responsesApiModels)
+    ? options.responsesApiModels.filter((v): v is string => typeof v === 'string')
+    : []
+  const chatApiModels = Array.isArray(options.chatApiModels)
+    ? options.chatApiModels.filter((v): v is string => typeof v === 'string')
+    : []
+  const rawEfforts = options.reasoningEfforts
+  const reasoningEfforts = Array.isArray(rawEfforts)
+    ? rawEfforts.filter(
+        (e): e is ReasoningEffort =>
+          typeof e === 'string' && ['low', 'medium', 'high', 'max'].includes(e),
+      )
+    : undefined
+  const interleavedField =
+    options.interleavedField === false
+      ? false
+      : typeof options.interleavedField === 'string'
+        ? options.interleavedField
+        : undefined
+
+  return {
+    routing: {
+      policy,
+      responsesApiModels: new Set(responsesApiModels),
+      chatApiModels: new Set(chatApiModels),
+    },
+    reasoningEfforts: reasoningEfforts && reasoningEfforts.length > 0 ? reasoningEfforts : undefined,
+    interleavedField,
+  }
+}
+
+/**
+ * True when the user configured at least one provider that points at an
+ * HTTP endpoint. Used to decide whether zero-config auto-detection is
+ * appropriate: creating a `litellm` provider when the user already named
+ * their own gateway would silently duplicate providers.
+ */
+function hasConfiguredEndpoint(config: Config): boolean {
+  for (const provider of Object.values(config.provider ?? {})) {
+    const options = (provider?.options ?? {}) as Record<string, unknown>
+    if (typeof options.baseURL === 'string' && options.baseURL) return true
+  }
+  return false
+}
+
+/**
  * Overlay metadata from `/v1/model/info` onto a `/v1/models` entry.
  * Fields already present on the lean entry win; the info block only
  * fills gaps (notably `mode`, which `/v1/models` omits for
@@ -85,122 +158,19 @@ function enrichModel(model: LiteLLMModel, info: LiteLLMModelInfo): LiteLLMModel 
 }
 
 /**
- * Map of effort level → the LiteLLM capability flag that declares it.
- * Used to auto-detect which variants a reasoning model should offer.
- */
-const REASONING_EFFORT_FLAG: Record<ReasoningEffort, keyof LiteLLMModel> = {
-  low: 'supports_low_reasoning_effort',
-  medium: 'supports_medium_reasoning_effort',
-  high: 'supports_high_reasoning_effort',
-  max: 'supports_max_reasoning_effort',
-}
-
-const ALL_REASONING_EFFORTS: ReasoningEffort[] = [
-  'low',
-  'medium',
-  'high',
-  'max',
-]
-
-/**
- * Build the OpenCode `variants` map for a reasoning model: one entry per
- * effort level, each carrying `{ reasoningEffort }`.
- *
- * - If `forcedEfforts` is set, use it verbatim (an explicit override for
- *   proxies that don't publish per-model effort flags).
- * - Otherwise read the model's `supports_*_reasoning_effort` flags. If the
- *   proxy reported none (all undefined), fall back to low/medium/high.
- */
-function buildVariants(
-  model: LiteLLMModel,
-  forcedEfforts?: ReasoningEffort[],
-): Record<string, { reasoningEffort: ReasoningEffort }> | undefined {
-  if (!model.supports_reasoning) return undefined
-
-  const efforts =
-    forcedEfforts && forcedEfforts.length > 0
-      ? forcedEfforts
-      : ALL_REASONING_EFFORTS.filter(
-          (effort) => model[REASONING_EFFORT_FLAG[effort]] === true,
-        )
-  // No flags reported by the proxy → use the common default set.
-  const list = efforts.length > 0 ? efforts : (['low', 'medium', 'high'] as ReasoningEffort[])
-
-  const variants: Record<string, { reasoningEffort: ReasoningEffort }> = {}
-  for (const effort of list) {
-    variants[effort] = { reasoningEffort: effort }
-  }
-  return variants
-}
-
-/**
- * Options that shape how a discovered model becomes a config-level entry.
- */
-export interface ConfigModelOptions {
-  reasoningEfforts?: ReasoningEffort[]
-  interleavedField?: string | false
-}
-
-/**
- * Convert a discovered LiteLLM model into an OpenCode config-level
- * model entry (the shape used in `provider.*.models` inside
- * `opencode.json`). Returns `null` for non-chat models (embedding,
- * image, audio) — they can't be used as primary chat models and would
- * clutter the picker.
- */
-function toConfigModel(
-  model: LiteLLMModel,
-  options: ConfigModelOptions = {},
-): Record<string, unknown> | null {
-  const type = categorizeModel(model)
-  if (type === 'embedding' || type === 'image' || type === 'audio') {
-    return null
-  }
-  const entry: Record<string, unknown> = {
-    name: formatModelName(model),
-  }
-  if (model.max_input_tokens || model.max_output_tokens) {
-    entry.limit = {
-      context: model.max_input_tokens ?? 0,
-      output: model.max_output_tokens ?? 0,
-    }
-  }
-  if (model.supports_function_calling) {
-    entry.tool_call = true
-  }
-  if (model.supports_reasoning) {
-    entry.reasoning = true
-    const variants = buildVariants(model, options.reasoningEfforts)
-    if (variants && Object.keys(variants).length > 0) {
-      entry.variants = variants
-    }
-    if (options.interleavedField === false) {
-      // Explicitly disabled.
-    } else {
-      const field = options.interleavedField ?? 'reasoning_content'
-      entry.interleaved = { field }
-    }
-  }
-  if (model.supports_vision) {
-    entry.attachment = true
-  }
-  const input: Array<'text' | 'image' | 'pdf' | 'audio'> = ['text']
-  if (model.supports_vision) input.push('image')
-  if (model.supports_pdf_input) input.push('pdf')
-  if (model.supports_audio_input) input.push('audio')
-  if (input.length > 1) {
-    entry.modalities = { input, output: ['text'] }
-  }
-  return entry
-}
-
-/**
  * LiteLLM Plugin for OpenCode.
  *
  * Uses the `config` hook to discover models from a LiteLLM proxy and
- * inject them into the provider's `models` map at startup. This is the
- * only reliable way to dynamically populate a provider — the
- * `provider.models` hook is not called by OpenCode for custom providers.
+ * inject them into the provider's `models` map at startup.
+ *
+ * Why the `config` hook? OpenCode's `provider.models` hook — the canonical
+ * plugin API for supplying models — only fires for providers present in
+ * the models.dev catalog (it de-dupes against `database[]` before
+ * user-config providers are merged; see opencode issue #25630). A custom
+ * provider like `litellm` is never in that catalog, so the hook is silently
+ * skipped. `config()` runs before OpenCode reads `cfg.provider` and
+ * mutations are honored, which makes it the only reliable mechanism for
+ * non-catalog providers on current releases.
  *
  * Configure the provider in your `opencode.json`:
  *
@@ -220,16 +190,13 @@ function toConfigModel(
  */
 export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
   return {
-    config: async (config: any) => {
-      // Ensure the provider entry exists
+    config: async (config: Config) => {
       if (!config.provider) config.provider = {}
+      const providers = config.provider as Record<string, ProviderLike>
 
-      // Find all matching LiteLLM providers
-      const providerIds = Object.keys(config.provider)
-      const liteLLMProviders: Array<{ id: string; provider: Record<string, unknown> }> = []
-
-      for (const id of providerIds) {
-        const provider = config.provider[id]
+      // Find all matching LiteLLM providers.
+      const liteLLMProviders: Array<{ id: string; provider: ProviderLike }> = []
+      for (const [id, provider] of Object.entries(providers)) {
         if (provider && typeof provider === 'object') {
           const options = (provider.options ?? {}) as Record<string, unknown>
           if (isLiteLLMProvider(id, options)) {
@@ -238,23 +205,28 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
         }
       }
 
-      // If no providers are matched (e.g., zero-config auto-detection),
-      // fall back to default 'litellm' provider to ensure backwards compatibility.
+      // Zero-config auto-detection: only synthesize the default `litellm`
+      // provider when the user hasn't configured any endpoint at all. If
+      // they named their own provider, tell them how to opt in instead of
+      // silently creating a duplicate.
       if (liteLLMProviders.length === 0) {
-        const id = CHAT_PROVIDER_ID
-        let provider = config.provider[id] as Record<string, unknown> | undefined
-        if (!provider) {
-          provider = {
-            npm: '@ai-sdk/openai-compatible',
-            name: 'LiteLLM (proxy)',
-            options: {},
-            models: {},
-          }
+        if (hasConfiguredEndpoint(config)) {
+          console.warn(
+            `[opencode-litellm] No LiteLLM provider matched. Providers are treated as LiteLLM when their id starts with "litellm" or their options set "litellm": true. Add {"options": {"litellm": true}} to your provider to enable model discovery.`,
+          )
+          return
         }
-        liteLLMProviders.push({ id, provider })
+        const provider = providers[CHAT_PROVIDER_ID] ?? {
+          npm: CHAT_SDK_NPM,
+          name: 'LiteLLM (proxy)',
+          options: {},
+          models: {},
+        }
+        if (!providers[CHAT_PROVIDER_ID]) providers[CHAT_PROVIDER_ID] = provider
+        liteLLMProviders.push({ id: CHAT_PROVIDER_ID, provider })
       }
 
-      // Process each matched provider
+      // Discover and inject models for each matched provider.
       for (const { id: providerId, provider } of liteLLMProviders) {
         const options = (provider.options ?? {}) as Record<string, unknown>
         const configuredBase =
@@ -267,8 +239,10 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
           process.env.LITELLM_API_KEY ?? process.env.LITELLM_MASTER_KEY
         const apiKey = configuredKey ?? envKey
         const customHeaders = readCustomHeaders(options)
+        const { routing, reasoningEfforts, interleavedField } =
+          readDiscoveryOptions(options)
 
-        // Resolve base URL
+        // Resolve base URL.
         let baseURL: string | null = null
         if (configuredBase) {
           baseURL = normalizeBaseURL(configuredBase)
@@ -283,63 +257,44 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
           continue
         }
 
-        // Initialize/Update the provider entry in config
-        if (!config.provider[providerId]) {
-          config.provider[providerId] = provider
-        }
-        const actualProvider = config.provider[providerId] as Record<string, unknown>
+        const actualProvider = providers[providerId]
+        if (!actualProvider.npm) actualProvider.npm = CHAT_SDK_NPM
+        const defaultNpm =
+          typeof actualProvider.npm === 'string' && actualProvider.npm
+            ? actualProvider.npm
+            : CHAT_SDK_NPM
 
-        if (!actualProvider.npm) {
-          actualProvider.npm = '@ai-sdk/openai-compatible'
+        const providerOptions = (actualProvider.options ?? {}) as Record<string, unknown>
+        if (typeof providerOptions.baseURL !== 'string') {
+          providerOptions.baseURL = `${baseURL}/v1`
         }
-
-        if (!actualProvider.options) {
-          actualProvider.options = { baseURL: `${baseURL}/v1` }
-        } else {
-          const actualOptions = actualProvider.options as Record<string, unknown>
-          if (!actualOptions.baseURL) {
-            actualOptions.baseURL = `${baseURL}/v1`
-          }
-        }
-
-        if (!actualProvider.models) {
+        if (!Array.isArray(actualProvider.models)) {
           actualProvider.models = {}
         }
-
         const models = actualProvider.models as Record<string, unknown>
 
-        // Discover models with timeout
-        const work = async () => {
-          const alreadyInjected = injectedModelIds.get(baseURL!)
-          if (
-            alreadyInjected &&
-            [...alreadyInjected].every((id) => models[id])
-          ) {
+        // Discover models with a timeout that actually cancels the fetches.
+        const controller = new AbortController()
+        const work = async (signal: AbortSignal) => {
+          // Repeat invocation (opencode re-runs the config hook several
+          // times, often against a fresh config object): reuse the cached
+          // discovery result instead of hitting the proxy again.
+          const cached = discoveredModelCache.get(baseURL!)
+          if (cached) {
+            let injected = 0
+            for (const [id, entry] of cached) {
+              if (!models[id]) {
+                models[id] = entry
+                injected++
+              }
+            }
+            console.log(
+              `[opencode-litellm] Merged ${cached.size} cached models for provider "${providerId}" from ${baseURL} (${injected} added)`,
+            )
             return
           }
 
-          // Read reasoning-effort / interleaved shaping options once per
-          // provider. `reasoningEfforts` also accepts string values so a
-          // config typo degrades to "use the per-model flags" instead of
-          // breaking discovery.
-          const rawEfforts = options.reasoningEfforts
-          const configModelOptions: ConfigModelOptions = {
-            reasoningEfforts: Array.isArray(rawEfforts)
-              ? rawEfforts.filter(
-                  (e): e is ReasoningEffort =>
-                    typeof e === 'string' &&
-                    ['low', 'medium', 'high', 'max'].includes(e),
-                )
-              : undefined,
-            interleavedField:
-              options.interleavedField === false
-                ? false
-                : typeof options.interleavedField === 'string'
-                  ? options.interleavedField
-                  : undefined,
-          }
-
-          if (!(await checkLiteLLMHealth(baseURL!, apiKey, customHeaders))) {
+          if (!(await checkLiteLLMHealth(baseURL!, apiKey, customHeaders, signal))) {
             console.warn(
               `[opencode-litellm] LiteLLM appears offline or unauthorized for provider "${providerId}" at ${baseURL}`,
             )
@@ -351,8 +306,8 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
           // it. The info call is best-effort: without it, classification
           // falls back to id heuristics.
           const [modelsResult, infoResult] = await Promise.allSettled([
-            discoverLiteLLMModels(baseURL!, apiKey, customHeaders),
-            discoverLiteLLMModelInfo(baseURL!, apiKey, customHeaders),
+            discoverLiteLLMModels(baseURL!, apiKey, customHeaders, signal),
+            discoverLiteLLMModelInfo(baseURL!, apiKey, customHeaders, signal),
           ])
 
           if (modelsResult.status === 'rejected') {
@@ -371,7 +326,7 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
           } else {
             const reason = infoResult.reason
             console.warn(
-              `[opencode-litellm] /v1/model/info unavailable for provider "${providerId}"; non-chat model filtering will use id heuristics only:`,
+              `[opencode-litellm] /v1/model/info unavailable for provider "${providerId}"; non-chat filtering and reasoning flags fall back to id heuristics:`,
               reason instanceof Error ? reason.message : String(reason),
             )
           }
@@ -383,7 +338,8 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
             return
           }
 
-          let added = 0
+          const api = { id: providerId, url: `${baseURL}/v1`, npm: defaultNpm }
+          const built = new Map<string, Record<string, unknown>>()
           let skipped = 0
           let wildcards = 0
           const unmatched: string[] = []
@@ -394,20 +350,23 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
               wildcards++
               continue
             }
-            // Don't overwrite user-curated entries
+            // Don't overwrite user-curated entries.
             if (models[model.id]) continue
             const info = infoByName?.get(model.id)
             if (infoByName && !info) unmatched.push(model.id)
-            const entry = toConfigModel(
-              info ? enrichModel(model, info) : model,
-              configModelOptions,
-            )
-            if (!entry) {
+            const enriched = info ? enrichModel(model, info) : model
+            const modelV2 = buildModelV2(enriched, {
+              providerID: providerId,
+              api,
+              transport: pickTransport(enriched, routing),
+              reasoningEfforts,
+              interleavedField,
+            })
+            if (!modelV2) {
               skipped++
               continue
             }
-            models[model.id] = entry
-            added++
+            built.set(model.id, toConfigModel(modelV2, defaultNpm))
           }
 
           if (unmatched.length > 0) {
@@ -418,16 +377,12 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
             )
           }
 
-          // Remove the seed placeholder if real models were discovered
-          if (models['_'] && Object.keys(models).length > 1) {
-            delete models['_']
-          }
-
-          injectedModelIds.set(baseURL!, new Set(Object.keys(models)))
+          for (const [id, entry] of built) models[id] = entry
+          discoveredModelCache.set(baseURL!, built)
 
           console.log(
             `[opencode-litellm] Discovered ${discovered.length} models for provider "${providerId}" from ${baseURL} ` +
-              `(${added} added` +
+              `(${built.size} added` +
               (skipped > 0 ? `, ${skipped} non-chat hidden` : '') +
               (wildcards > 0 ? `, ${wildcards} wildcard ignored` : '') +
               ')',
@@ -435,18 +390,15 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
         }
 
         await Promise.race([
-          work(),
+          work(controller.signal),
           new Promise<void>((resolve) =>
-            setTimeout(resolve, DISCOVERY_TIMEOUT_MS),
+            setTimeout(() => {
+              controller.abort()
+              resolve()
+            }, DISCOVERY_TIMEOUT_MS),
           ),
         ])
       }
     },
   }
-}
-
-// Re-export the responses plugin for backwards compat, but it's now a no-op.
-// The config hook approach handles all models in a single provider.
-export const LiteLLMResponsesPlugin: Plugin = async (_input: PluginInput) => {
-  return {}
 }

@@ -94,9 +94,8 @@ opencode
 | 🔍 **Auto-detection** | Probes `localhost:4000`, `:8000`, `:8080` and adopts the first responsive proxy. |
 | 📡 **Dynamic discovery** | Queries `/v1/models` so your OpenCode model picker always reflects your live `model_list`. |
 | 🏷️ **Smart formatting** | Turns `anthropic/claude-3-5-sonnet` into `Claude 3 5 Sonnet` in the picker — handles versions, sizes, quantizations, and brand-cased names like `gpt-4o`. |
-| 🧠 **Modality-aware** | Enriches `/v1/models` entries with `/v1/model/info` (`mode`, token limits, capability flags) and hides embedding / image / audio models from the picker. |
-| 🧪 **Reasoning-aware routing** | Auto-routes `gpt-5*` / `o1`/`o3`/`o4*` models through a sibling `litellm-responses` provider that uses `/v1/responses`, so tools + `reasoning_effort` actually work. Override per model via `responsesApiModels` / `chatApiModels`. |
-| 🏢 **Provider extraction** | Pulls `litellm_provider` (or the `provider/model` prefix) into `organizationOwner` so models group correctly in the UI. |
+| 🧠 **Modality-aware** | Enriches `/v1/models` entries with `/v1/model/info` (`mode`, token limits, capability flags) and hides embedding / image / audio / rerank models from the picker. |
+| 🧪 **Reasoning-aware routing** | Auto-routes `gpt-5*` / `o1`/`o3`/`o4*` models through the OpenAI Responses API (`/v1/responses`, via per-model `@ai-sdk/openai`) so tools + `reasoning_effort` actually work. Detection prefers the proxy-reported `mode === 'responses'`, then the model id. Override per model via `responsesApiModels` / `chatApiModels`. |
 | 🔐 **Auth-aware** | Honours `LITELLM_API_KEY` / `LITELLM_MASTER_KEY` env vars or `provider.litellm.options.apiKey`. |
 | 🌐 **Gateway-friendly** | Supports `customHeaders` for proxies behind Cloudflare Access or other API gateways requiring extra HTTP headers. |
 | ⏱️ **Non-blocking startup** | Health checks fail fast (3 s); discovery fetches are capped at **15 s** for slow remote proxies. Repeat config-hook invocations are a no-op. |
@@ -178,7 +177,7 @@ Engines sits on the upstream model route as the governed control plane.
 
 ### Overriding or curating individual models (optional)
 
-If you want to rename a model in the picker, pin its `organizationOwner`, or otherwise hand-curate metadata, add it under `models`. The plugin **preserves your entries verbatim** and only injects discovered models whose key isn't already defined:
+If you want to rename a model in the picker or otherwise hand-curate metadata, add it under `models`. The plugin **preserves your entries verbatim** and only injects discovered models whose key isn't already defined:
 
 ```jsonc
 {
@@ -205,16 +204,19 @@ Here, `openai/gpt-4o` keeps your custom name; every other model from the proxy i
 
 OpenAI's reasoning-tier models reject requests that combine `reasoning_effort`
 with function tools when sent to `/v1/chat/completions`. The OpenAI Responses
-API (`/v1/responses`) has no such restriction, so the plugin routes those
-models through a **second provider entry** named `litellm-responses` that
-uses an SDK speaking the Responses API.
+API (`/v1/responses`) has no such restriction. OpenCode routes a model to
+`/v1/responses` based on the AI-SDK it uses for that model:
+`@ai-sdk/openai-compatible` → chat completions, `@ai-sdk/openai` → responses.
 
-You don't need to do anything for the default behaviour — the plugin
-detects reasoning-tier models from their id (`gpt-5*`, `o1*`, `o3*`,
-`o4*`) and from LiteLLM's `mode === 'responses'` field, and creates the
-sibling provider lazily.
+The plugin detects reasoning-tier models from the proxy's
+`mode === 'responses'` field (authoritative) and from the model id
+(`gpt-5*`, `o1*`, `o3*`, `o4*`) as a fallback, then emits a **per-model
+`provider.npm: "@ai-sdk/openai"` override** on the discovered entry. That
+keeps a single `litellm` provider in the picker — no sibling provider, no
+duplication — while the responses models still speak `/v1/responses`.
 
-To override the routing per model:
+You don't need to do anything for the default behaviour. To override the
+routing per model:
 
 ```jsonc
 {
@@ -237,10 +239,8 @@ To override the routing per model:
 }
 ```
 
-The two providers share `baseURL` and `apiKey`. Models curated by hand
-under either provider's `models` block are preserved verbatim, and a
-discovered model is skipped if its key already exists under **either**
-provider.
+Models curated by hand under the provider's `models` block are preserved
+verbatim; a discovered model is never overwritten.
 
 > **Note**: this requires LiteLLM ≥ 1.40 (which proxies `/v1/responses`)
 > and an `@ai-sdk/openai` version that supports the Responses API. Older
@@ -355,21 +355,21 @@ sequenceDiagram
     Plugin->>LL: GET /v1/models (with auth if set)
     Plugin->>LL: GET /v1/model/info (best-effort, for `mode` + limits)
     LL-->>Plugin: { data: [...models] } + per-model info
-    Plugin->>Plugin: enrich models, hide non-chat (embedding/image/audio)
+    Plugin->>Plugin: enrich models, hide non-chat (embedding/image/audio/rerank)
     Plugin->>Plugin: format names, infer modalities, extract owner
-    Plugin->>Plugin: bucket each model by transport (chat vs responses)
-    Plugin->>OC: merge chat-completions models into provider.litellm
-    Plugin->>OC: merge responses models into provider.litellm-responses (lazy)
+    Plugin->>Plugin: pick transport per model (proxy mode then id heuristic)
+    Plugin->>OC: merge chat models into provider.litellm
+    Plugin->>OC: merge responses models with per-model npm @ai-sdk/openai
     OC->>OC: render model picker with all eligible discovered chat models
 ```
 
 1. On OpenCode startup the `config` lifecycle hook fires.
 2. If `provider.litellm` exists, its `baseURL` is used. Otherwise common ports are probed.
 3. A health check (`GET /v1/models`) verifies the proxy is reachable and authorized.
-4. Models from the response are enriched with `/v1/model/info` metadata (`mode`, token limits, capability flags — `/v1/models` omits these for database-defined models) and converted into OpenCode model entries keyed by `id`, with formatted `name`, `organizationOwner`, and inferred `modalities`. Non-chat models (embedding / image / audio) are excluded from the picker.
-5. Each model is bucketed by transport — reasoning-tier models (`gpt-5*`, `o1`/`o3`/`o4*`, or anything with `mode === 'responses'`) go into the `litellm-responses` provider; everything else goes into `litellm`. Per-model overrides via `responsesApiModels` / `chatApiModels` win.
-6. Discovered models are merged on top of any user-defined ones — never overwriting them. A model is skipped if its key already exists under **either** provider.
-7. The whole flow is wrapped in a `Promise.race` against a 20 s timeout so a slow proxy never blocks boot.
+4. Models from the response are enriched with `/v1/model/info` metadata (`mode`, token limits, capability flags — `/v1/models` omits these for database-defined models) and converted into OpenCode model entries keyed by `id`, with formatted `name` and inferred `modalities`. Non-chat models (embedding / image / audio / rerank / moderation) are excluded from the picker — only when the proxy reports no `mode` at all do we assume a model is chat.
+5. Each model's transport is decided: `mode === 'responses'` or an id matching `gpt-5*` / `o1|o3|o4*` (or anything explicitly in `responsesApiModels`) routes through `/v1/responses`. Per-model overrides via `responsesApiModels` / `chatApiModels` and the `transport` policy win. Responses models get a per-model `provider.npm: "@ai-sdk/openai"` override so they stay in the same provider but speak `/v1/responses`.
+6. Discovered models are merged on top of any user-defined ones — never overwriting them.
+7. The whole flow is wrapped in a `Promise.race` against a 20 s timeout that **aborts** the in-flight fetches, so a slow proxy never blocks boot.
 
 ## 📋 Requirements
 
@@ -456,7 +456,7 @@ The `customHeaders` map works for any gateway that requires extra HTTP headers �
 
 This error comes from OpenAI: their reasoning-tier models (gpt-5, o1, o3, o4) refuse function-tool calls on `/v1/chat/completions` when `reasoning_effort` is set. They require `/v1/responses` instead.
 
-As of `0.2.0`, `opencode-litellm` automatically routes those models through a sibling `litellm-responses` provider that uses the Responses API. If your model id doesn't match the heuristic (e.g. you renamed it in LiteLLM), add it explicitly:
+`opencode-litellm` automatically routes those models through `/v1/responses` via a per-model `@ai-sdk/openai` override. If your model id doesn't match the heuristic (e.g. you renamed it in LiteLLM), add it explicitly:
 
 ```jsonc
 "provider": {
@@ -468,15 +468,22 @@ As of `0.2.0`, `opencode-litellm` automatically routes those models through a si
 }
 ```
 
-The model will appear under the **LiteLLM (responses)** provider in the picker; pick it from there and tool-calling will work.
+The model keeps its id in the single provider's picker; its entry carries a per-model `provider.npm: "@ai-sdk/openai"` override so requests go to `/v1/responses` and tool-calling works.
 </details>
 
 <details>
-<summary><b>Why are there suddenly two providers (<code>litellm</code> and <code>litellm-responses</code>) in the picker?</b></summary>
+<summary><b>Why do some models appear in the picker and everything routes to the same provider?</b></summary>
 
-Same LiteLLM proxy, different transport. `litellm` talks to `/v1/chat/completions`; `litellm-responses` talks to `/v1/responses`. The split is required for OpenAI reasoning models — see the FAQ entry above.
+Everything lives under the single `litellm` provider, but models that must use
+the Responses API (`gpt-5*`, `o1`/`o3`/`o4*`, or anything LiteLLM reports with
+`mode: responses`) get a per-model `@ai-sdk/openai` SDK override, so their
+requests go to `/v1/responses` while all other models hit
+`/v1/chat/completions`. No second provider is created — the transport split is
+per-model, not per-provider.
 
-The responses provider is created lazily and only appears if at least one discovered model needs it. To collapse everything back into a single provider, set `"transport": "chat"` in `provider.litellm.options` (you'll lose tool-calling on reasoning models in exchange).
+To send every model through chat completions for testing, set
+`"transport": "chat"` in `provider.litellm.options` (you'll lose tool-calling
+on reasoning models in exchange).
 </details>
 
 ## 🛠️ Development
@@ -496,11 +503,10 @@ src/
 ├── types/index.ts              # LiteLLM API types
 ├── utils/
 │   ├── litellm-api.ts          # health check, discovery (/v1/models + /v1/model/info), auto-detect
-│   └── format-model-name.ts    # owner extraction, name formatting, categorization
+│   └── format-model-name.ts    # name formatting, categorization, transport heuristic
 └── plugin/
-    ├── index.ts                # LiteLLMPlugin entry (config hook, enrichment, filtering)
-    ├── discover.ts             # V2 Model bucketing (unused by the config hook)
-    └── build-model.ts          # V2 Model entry builder
+    ├── index.ts                # LiteLLMPlugin (config hook: discovery, enrichment, merge)
+    └── build-model.ts          # canonical LiteLLMModel → ModelV2 → config-entry builder + transport pick
 ```
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the full contributor workflow.

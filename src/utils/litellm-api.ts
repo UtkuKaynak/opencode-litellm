@@ -41,17 +41,32 @@ function buildHeaders(apiKey?: string, customHeaders?: Record<string, string>): 
   return headers
 }
 
+/**
+ * Combine a hard fetch timeout with an optional external abort signal so
+ * callers can cancel discovery (e.g. the plugin's boot timeout) without
+ * losing the per-request budget.
+ */
+function timeoutSignal(ms: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(ms)
+  if (!signal) return timeout
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([timeout, signal])
+  }
+  return signal
+}
+
 /** Lightweight ping to see whether a LiteLLM server is reachable. */
 export async function checkLiteLLMHealth(
   baseURL: string = DEFAULT_LITELLM_URL,
   apiKey?: string,
   customHeaders?: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   try {
     const response = await fetch(buildAPIURL(baseURL), {
       method: 'GET',
       headers: buildHeaders(apiKey, customHeaders),
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+      signal: timeoutSignal(HEALTH_TIMEOUT_MS, signal),
     })
     // 401 still means a server is alive — we just don't have the right
     // credentials. Surface that as "unhealthy" so the user is prompted
@@ -67,12 +82,13 @@ export async function discoverLiteLLMModels(
   baseURL: string = DEFAULT_LITELLM_URL,
   apiKey?: string,
   customHeaders?: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<LiteLLMModel[]> {
   const url = buildAPIURL(baseURL)
   const response = await fetch(url, {
     method: 'GET',
     headers: buildHeaders(apiKey, customHeaders),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal: timeoutSignal(FETCH_TIMEOUT_MS, signal),
   })
 
   if (!response.ok) {
@@ -93,12 +109,13 @@ export async function discoverLiteLLMModelInfo(
   baseURL: string = DEFAULT_LITELLM_URL,
   apiKey?: string,
   customHeaders?: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<Map<string, LiteLLMModelInfo>> {
   const url = buildAPIURL(baseURL, MODEL_INFO_ENDPOINT)
   const response = await fetch(url, {
     method: 'GET',
     headers: buildHeaders(apiKey, customHeaders),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal: timeoutSignal(FETCH_TIMEOUT_MS, signal),
   })
 
   if (!response.ok) {

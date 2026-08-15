@@ -1,20 +1,6 @@
 import type { LiteLLMModel } from '../types'
 
 /**
- * Extract owner / provider from a LiteLLM model ID.
- *
- * LiteLLM model IDs commonly take the shape `<provider>/<model>` (e.g.
- * `openai/gpt-4o`, `anthropic/claude-3-5-sonnet`, `bedrock/...`). When
- * available we prefer the `litellm_provider` field returned by the API.
- */
-export function extractModelOwner(model: LiteLLMModel): string | undefined {
-  if (model.litellm_provider) return model.litellm_provider
-  const parts = model.id.split('/')
-  if (parts.length > 1) return parts[0]
-  return undefined
-}
-
-/**
  * Strip Vertex-style version pinning suffixes that have no place in a
  * display name. LiteLLM exposes Anthropic-on-Vertex models with ids
  * like `claude-opus-4-5@20251101` or `claude-sonnet-4-6@default`; those
@@ -73,14 +59,24 @@ function joinTrailingVersionPair(tokens: string[]): string[] {
 /**
  * Categorize the model so we can attach sensible `modalities` metadata
  * in the OpenCode provider config.
+ *
+ * The proxy's `mode` field is authoritative when present: any mode that
+ * is not chat-like (e.g. `rerank`, `moderation`, `reranking_v2`) is
+ * classified `'unknown'` and hidden from the picker. Only when the proxy
+ * reports NO mode at all do we fall back to id heuristics, and only if
+ * those don't match a non-chat signature do we assume `'chat'` — an
+ * OpenAI-compatible proxy whose `/v1/models` carries no metadata is a
+ * chat proxy by default.
  */
 export function categorizeModel(model: LiteLLMModel): 'chat' | 'embedding' | 'image' | 'audio' | 'unknown' {
   if (model.mode) {
     const m = model.mode.toLowerCase()
     if (m.includes('embedding')) return 'embedding'
-    if (m.includes('image')) return 'image'
+    if (m.includes('image') || m.includes('image_generation')) return 'image'
     if (m.includes('audio') || m.includes('speech') || m.includes('transcription')) return 'audio'
-    if (m.includes('chat') || m.includes('completion')) return 'chat'
+    if (m.includes('chat') || m.includes('completion') || m.includes('responses')) return 'chat'
+    // Explicitly non-chat modes (rerank, moderation, ...) must not be treated as chat.
+    return 'unknown'
   }
 
   const id = model.id.toLowerCase()
