@@ -32,7 +32,7 @@ Auto-detect a running LiteLLM proxy, pull every model from `/v1/models`, and reg
 
 This is a fork of the upstream
 [`opencode-litellm`](https://github.com/yuseferi/opencode-litellm) project.
-On top of upstream v0.7.0 it adds two things:
+On top of upstream v0.7.0 it adds:
 
 - **Reasoning-effort variants** — reasoning models get their `reasoning_effort`
   levels exposed as OpenCode model variants (the picker's thinking levels),
@@ -41,6 +41,16 @@ On top of upstream v0.7.0 it adds two things:
 - **Interleaved reasoning** — reasoning models get an `interleaved: { field:
   "reasoning_content" }` entry by default, so the reasoning text streams
   inline (opencode's standard `interleaved` schema).
+- **Per-model Responses-API routing** — instead of creating a second
+  `litellm-responses` provider entry, each discovered reasoning model gets a
+  per-model `provider.npm` override (`@ai-sdk/openai` → `/v1/responses`,
+  `@ai-sdk/openai-compatible` otherwise), so `reasoning_effort` + tools work
+  while keeping a single `litellm` provider in the picker. Detectable via the
+  proxy's `mode === 'responses'` field, model id heuristics, or explicit
+  `transport` / `responsesApiModels` / `chatApiModels` options.
+- **Noisy-discovery fix** — upstream re-queried `/v1/models` on every
+  config-hook invocation; here the discovered entries are cached per baseURL
+  so repeated hooks merge from cache instead of hammering the proxy.
 
 The changes here were written with heavy AI assistance and then reviewed,
 tested, and validated by me (the maintainer of this fork) before publishing.
@@ -98,7 +108,7 @@ opencode
 | 🧪 **Reasoning-aware routing** | Auto-routes `gpt-5*` / `o1`/`o3`/`o4*` models through the OpenAI Responses API (`/v1/responses`, via per-model `@ai-sdk/openai`) so tools + `reasoning_effort` actually work. Detection prefers the proxy-reported `mode === 'responses'`, then the model id. Override per model via `responsesApiModels` / `chatApiModels`. |
 | 🔐 **Auth-aware** | Honours `LITELLM_API_KEY` / `LITELLM_MASTER_KEY` env vars or `provider.litellm.options.apiKey`. |
 | 🌐 **Gateway-friendly** | Supports `customHeaders` for proxies behind Cloudflare Access or other API gateways requiring extra HTTP headers. |
-| ⏱️ **Non-blocking startup** | Health checks fail fast (3 s); discovery fetches are capped at **15 s** for slow remote proxies. Repeat config-hook invocations are a no-op. |
+| ⏱️ **Non-blocking startup** | Health checks fail fast (3 s); discovery fetches are capped at **15 s** for slow remote proxies. Repeat config-hook invocations merge from a per-baseURL cache instead of re-querying the proxy. |
 | 🤝 **Non-destructive merge** | Only adds models you don't already have configured. Hand-curated entries are preserved verbatim. |
 | 🪶 **Zero runtime deps** | Only depends on `@opencode-ai/plugin`. No build step, no bundler. |
 | 🔒 **TypeScript strict** | Strict-mode compiled, fully typed public API. |
