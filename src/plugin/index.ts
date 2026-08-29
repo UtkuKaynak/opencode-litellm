@@ -24,6 +24,7 @@ interface ModelFilterOptions {
   include?: string
   exclude?: string
   upstreamProviders?: Set<string>
+  group?: string
   autoCategories?: boolean
 }
 
@@ -109,6 +110,19 @@ function matchesModelFilter(
 
   if (filter.exclude && testPattern(filter.exclude, modelId)) {
     return false
+  }
+
+  if (filter.group) {
+    const modelGroup =
+      model.group ??
+      model.category ??
+      info?.group ??
+      info?.category ??
+      info?.provider_name ??
+      info?.provider
+    if (modelGroup !== filter.group) {
+      return false
+    }
   }
 
   if (filter.upstreamProviders && filter.upstreamProviders.size > 0) {
@@ -227,7 +241,10 @@ function readDiscoveryOptions(
     if (list.length > 0) upstreamProviders = new Set(list)
   }
 
-  const hasExplicitFilter = Boolean(include || exclude || upstreamProviders)
+  const rawGroup = options.group ?? options.category
+  const group = typeof rawGroup === 'string' && rawGroup.trim() ? rawGroup.trim() : undefined
+
+  const hasExplicitFilter = Boolean(include || exclude || upstreamProviders || group || options._synthesized)
   const autoCategories =
     options.autoCategories === false || options.autoCategorize === false || hasExplicitFilter
       ? false
@@ -245,6 +262,7 @@ function readDiscoveryOptions(
       include,
       exclude,
       upstreamProviders,
+      group,
       autoCategories,
     },
   }
@@ -500,14 +518,34 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
                   typeof actualProvider.name === 'string' && actualProvider.name
                     ? actualProvider.name
                     : 'LiteLLM'
+
+                const synthesizedOptions: Record<string, unknown> = {
+                  ...providerOptions,
+                  autoCategories: false,
+                  autoCategorize: false,
+                  _synthesized: true,
+                }
+
+                const explicitGroup =
+                  model.group ??
+                  model.category ??
+                  info?.group ??
+                  info?.category ??
+                  info?.provider_name ??
+                  info?.provider
+                if (typeof explicitGroup === 'string' && explicitGroup.trim()) {
+                  synthesizedOptions.group = explicitGroup.trim()
+                } else {
+                  const litellmProv = (info?.litellm_provider ?? model.litellm_provider ?? '').toLowerCase().trim()
+                  if (litellmProv && litellmProv !== 'openai' && litellmProv !== 'custom') {
+                    synthesizedOptions.upstreamProvider = litellmProv
+                  }
+                }
+
                 providers[targetProviderId] = {
                   npm: defaultNpm,
                   name: `${cat.label} · ${baseName}`,
-                  options: {
-                    ...providerOptions,
-                    autoCategories: false,
-                    autoCategorize: false,
-                  },
+                  options: synthesizedOptions,
                   models: {},
                 }
               }

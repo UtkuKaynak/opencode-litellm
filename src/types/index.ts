@@ -207,6 +207,14 @@ export interface LiteLLMOptions {
    */
   autoCategorize?: boolean
   /**
+   * Filter models by their explicit `group` or `category` metadata in `/v1/model/info`.
+   */
+  group?: string
+  /**
+   * Alias for `group`.
+   */
+  category?: string
+  /**
    * Filter models to include in this provider by matching their model ID.
    * Accepts a regex pattern string (e.g. `"-local$"`, `"-antigravity$"`)
    * or a plain substring.

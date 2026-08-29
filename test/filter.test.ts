@@ -117,14 +117,80 @@ test('LiteLLMPlugin dynamic auto-categorization driven by model_info metadata an
     )
     assert.equal(providers['litellm-local'].name, 'Local · Gateway')
 
+    // OpenCode Go models check
+    assert.deepEqual(
+      Object.keys(providers['litellm-opencode-go'].models),
+      ['deepseek-v4-flash-opencode-go'],
+    )
+
     // OpenRouter (discovered from litellm_provider) check
     assert.equal(providers['litellm-openrouter'].name, 'Openrouter · Gateway')
+    assert.deepEqual(
+      Object.keys(providers['litellm-openrouter'].models),
+      ['claude-3-7-sonnet-openrouter'],
+    )
 
     // Default model pointer should be updated to match the synthesized category
     assert.equal(config.model, 'litellm-google-antigravity/gemini-3.7-flash-b1-antigravity')
 
     // Empty parent provider should be deleted
     assert.equal(providers['litellm'], undefined)
+  } finally {
+    restoreFetch()
+  }
+})
+
+test('LiteLLMPlugin handles repeated config invocations without model cross-contamination', async () => {
+  const restoreFetch = setupMockFetch()
+  try {
+    const plugin = await LiteLLMPlugin({} as any)
+
+    const config: Config = {
+      model: 'litellm/gemini-3.7-flash-b1-antigravity',
+      provider: {
+        litellm: {
+          name: 'Gateway',
+          options: {
+            baseURL: 'http://127.0.0.1:4000/v1',
+          },
+        },
+      },
+    }
+
+    // Pass 1
+    if (plugin.config) {
+      await plugin.config(config)
+    }
+
+    // Pass 2 (simulate OpenCode re-invoking config hook on same mutated config)
+    if (plugin.config) {
+      await plugin.config(config)
+    }
+
+    // Pass 3
+    if (plugin.config) {
+      await plugin.config(config)
+    }
+
+    const providers = config.provider as Record<string, any>
+
+    // Verify OpenCode Go ONLY has its own model and not local / antigravity models
+    assert.deepEqual(
+      Object.keys(providers['litellm-opencode-go'].models),
+      ['deepseek-v4-flash-opencode-go'],
+    )
+
+    // Verify Local ONLY has local models
+    assert.deepEqual(
+      Object.keys(providers['litellm-local'].models).sort(),
+      ['qwen3.6-35b-local', 'thinkingcap-qwen3.6-27b-local'].sort(),
+    )
+
+    // Verify OpenRouter ONLY has openrouter model
+    assert.deepEqual(
+      Object.keys(providers['litellm-openrouter'].models),
+      ['claude-3-7-sonnet-openrouter'],
+    )
   } finally {
     restoreFetch()
   }
