@@ -327,6 +327,96 @@ If your LiteLLM proxy requires a master key, expose it via either approach:
 
 The env var path lets you commit `opencode.json` without leaking secrets.
 
+### Provider Categorization & Filtering
+
+By default, the plugin **dynamically auto-categorizes** models into clean groups in the OpenCode picker. It uses metadata from LiteLLM's `model_info` (`group`, `category`, or `provider_name`), LiteLLM's upstream provider name (`openrouter`, `anthropic`, `ollama`, `groq`, `bedrock`), or model ID namespace prefixes.
+
+#### Dynamic Auto-Categorization (Default)
+
+In your `litellm` `config.yaml`, declare `group` in `model_info`:
+
+```yaml
+model_list:
+  - model_name: "qwen-32b-local"
+    litellm_params:
+      model: "openai/qwen-32b"
+      api_base: "http://127.0.0.1:8000/v1"
+    model_info:
+      group: "Local Models"
+
+  - model_name: "claude-3-7-sonnet-cloud"
+    litellm_params:
+      model: "anthropic/claude-3-7-sonnet-20250219"
+      api_key: "os.environ/ANTHROPIC_API_KEY"
+    model_info:
+      group: "Anthropic Direct"
+```
+
+In your `opencode.json`, you only need a single provider block:
+
+```jsonc
+{
+  "provider": {
+    "litellm": {
+      "options": {
+        "baseURL": "http://localhost:4000/v1",
+        "apiKey": "{env:LITELLM_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+OpenCode will automatically display separated categories in its picker (e.g. `Local Models · LiteLLM`, `Anthropic Direct · LiteLLM`, `OpenRouter · LiteLLM`).
+
+#### Manual / Filtered Categories (Optional)
+
+If you prefer to define explicit provider categories manually in `opencode.json`, you can use `group`, `filter` / `include`, `exclude`, or `upstreamProvider`:
+
+```jsonc
+{
+  "provider": {
+    "local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local Inference",
+      "options": {
+        "baseURL": "http://localhost:4000/v1",
+        "apiKey": "{env:LITELLM_API_KEY}",
+        "litellm": true,
+        "group": "Local Models"
+      }
+    },
+    "openrouter": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "OpenRouter Cloud",
+      "options": {
+        "baseURL": "http://localhost:4000/v1",
+        "apiKey": "{env:LITELLM_API_KEY}",
+        "litellm": true,
+        "upstreamProvider": "openrouter"
+      }
+    }
+  }
+}
+```
+
+#### Disabling Auto-Categorization
+
+To keep all discovered models in a single flat list under the parent provider, set `"autoCategories": false`:
+
+```jsonc
+{
+  "provider": {
+    "litellm": {
+      "options": {
+        "baseURL": "http://localhost:4000/v1",
+        "autoCategories": false
+      }
+    }
+  }
+}
+```
+
 ### Custom headers (Cloudflare Access, API gateways)
 
 If your LiteLLM proxy is behind Cloudflare Access or another gateway that requires extra HTTP headers, use the `customHeaders` option:
