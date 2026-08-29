@@ -20,18 +20,121 @@ const CHAT_PROVIDER_ID = 'litellm'
 // models/model-info fetch phase, with headroom.
 const DISCOVERY_TIMEOUT_MS = 20000
 
+interface ModelFilterOptions {
+  include?: string
+  exclude?: string
+  upstreamProviders?: Set<string>
+  autoCategories?: boolean
+}
+
+function formatProviderLabel(id: string): string {
+  const parts = id.split(/[-_]/).filter(Boolean)
+  return parts.map((p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()).join(' ')
+}
+
 /**
- * Per-baseURL cache of the discovered-and-built config-model entries.
- *
- * OpenCode invokes the `config` hook several times per run — and each
- * invocation can carry a freshly-parsed config object whose models map is
- * empty again. Instead of re-querying the proxy on every invocation, the
- * first run discovers and builds the entries, then repeat runs merge the
- * cached entries into the new models map (still never overwriting
- * user-curated ones). Per the README, adding models to LiteLLM requires an
- * opencode restart anyway, so a process-lifetime cache is correct.
+ * Automatically resolve a model's category ID and display label from its
+ * explicit metadata (group/category/provider_name), upstream litellm_provider,
+ * or ID prefix.
  */
-const discoveredModelCache = new Map<string, Map<string, Record<string, unknown>>>()
+export function resolveModelCategory(
+  model: LiteLLMModel,
+  info: LiteLLMModelInfo | undefined,
+  baseProviderId: string,
+): { id: string; label: string } {
+  // 1. Explicit group / category declared in LiteLLM model_info
+  const explicitGroup =
+    model.group ??
+    model.category ??
+    info?.group ??
+    info?.category ??
+    info?.provider_name ??
+    info?.provider
+  if (typeof explicitGroup === 'string' && explicitGroup.trim()) {
+    const raw = explicitGroup.trim()
+    const slug = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+    return { id: `${baseProviderId}-${slug}`, label: raw }
+  }
+
+  // 2. Upstream litellm_provider (openrouter, anthropic, ollama, groq, bedrock, etc.)
+  const litellmProv = (info?.litellm_provider ?? model.litellm_provider ?? '').toLowerCase().trim()
+  if (litellmProv && litellmProv !== 'openai' && litellmProv !== 'custom') {
+    const label = formatProviderLabel(litellmProv)
+    const slug = litellmProv
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+    return { id: `${baseProviderId}-${slug}`, label }
+  }
+
+  // 3. Provider namespace prefix in model id (e.g. "openrouter/anthropic/...", "ollama/llama3")
+  const slashIdx = model.id.indexOf('/')
+  if (slashIdx > 0) {
+    const prefix = model.id.slice(0, slashIdx).trim().toLowerCase()
+    if (prefix && prefix !== 'openai' && prefix !== 'custom') {
+      const label = formatProviderLabel(prefix)
+      const slug = prefix
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+      return { id: `${baseProviderId}-${slug}`, label }
+    }
+  }
+
+  return { id: baseProviderId, label: 'Default' }
+}
+
+/**
+ * Test if a string matches a pattern (treated as RegExp if valid, otherwise substring).
+ */
+function testPattern(pattern: string, text: string): boolean {
+  try {
+    const re = new RegExp(pattern, 'i')
+    return re.test(text)
+  } catch {
+    return text.toLowerCase().includes(pattern.toLowerCase())
+  }
+}
+
+/**
+ * Evaluate if a model matches the provider's filtering options.
+ */
+function matchesModelFilter(
+  model: LiteLLMModel,
+  info: LiteLLMModelInfo | undefined,
+  filter: ModelFilterOptions,
+): boolean {
+  const modelId = model.id
+
+  if (filter.exclude && testPattern(filter.exclude, modelId)) {
+    return false
+  }
+
+  if (filter.upstreamProviders && filter.upstreamProviders.size > 0) {
+    const prov = (info?.litellm_provider ?? model.litellm_provider ?? '').toLowerCase()
+    if (!filter.upstreamProviders.has(prov)) {
+      return false
+    }
+  }
+
+  if (filter.include) {
+    return testPattern(filter.include, modelId)
+  }
+
+  return true
+}
+
+/**
+ * Raw discovery results cached per baseURL so multiple providers pointing
+ * to the same LiteLLM instance do not trigger duplicate network fetches.
+ */
+interface RawDiscoveryResult {
+  discovered: LiteLLMModel[]
+  infoByName: Map<string, LiteLLMModelInfo> | null
+}
+
+const rawDiscoveryCache = new Map<string, RawDiscoveryResult>()
 
 /** A provider entry as it appears inside `config.provider`. */
 type ProviderLike = Record<string, unknown>
@@ -82,6 +185,7 @@ function readDiscoveryOptions(
   routing: TransportRouting
   reasoningEfforts?: ReasoningEffort[]
   interleavedField?: string | false
+  filter: ModelFilterOptions
 } {
   const policy =
     options.transport === 'chat' || options.transport === 'responses' || options.transport === 'auto'
@@ -107,6 +211,28 @@ function readDiscoveryOptions(
         ? options.interleavedField
         : undefined
 
+  const rawInclude = options.include ?? options.filter
+  const include = typeof rawInclude === 'string' && rawInclude.trim() ? rawInclude.trim() : undefined
+  const rawExclude = options.exclude
+  const exclude = typeof rawExclude === 'string' && rawExclude.trim() ? rawExclude.trim() : undefined
+
+  const rawProv = options.upstreamProvider ?? options.litellmProvider
+  let upstreamProviders: Set<string> | undefined
+  if (typeof rawProv === 'string' && rawProv.trim()) {
+    upstreamProviders = new Set([rawProv.trim().toLowerCase()])
+  } else if (Array.isArray(rawProv)) {
+    const list = rawProv
+      .filter((p): p is string => typeof p === 'string' && Boolean(p.trim()))
+      .map((p) => p.trim().toLowerCase())
+    if (list.length > 0) upstreamProviders = new Set(list)
+  }
+
+  const hasExplicitFilter = Boolean(include || exclude || upstreamProviders)
+  const autoCategories =
+    options.autoCategories === false || options.autoCategorize === false || hasExplicitFilter
+      ? false
+      : options.autoCategories === true || options.autoCategorize === true || true
+
   return {
     routing: {
       policy,
@@ -115,6 +241,12 @@ function readDiscoveryOptions(
     },
     reasoningEfforts: reasoningEfforts && reasoningEfforts.length > 0 ? reasoningEfforts : undefined,
     interleavedField,
+    filter: {
+      include,
+      exclude,
+      upstreamProviders,
+      autoCategories,
+    },
   }
 }
 
@@ -141,6 +273,8 @@ function hasConfiguredEndpoint(config: Config): boolean {
 function enrichModel(model: LiteLLMModel, info: LiteLLMModelInfo): LiteLLMModel {
   return {
     ...model,
+    litellm_provider: model.litellm_provider ?? info.litellm_provider,
+    group: model.group ?? info.group ?? info.category ?? info.provider_name ?? info.provider,
     mode: model.mode ?? info.mode,
     max_tokens: model.max_tokens ?? info.max_tokens,
     max_input_tokens: model.max_input_tokens ?? info.max_input_tokens,
@@ -239,7 +373,7 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
           process.env.LITELLM_API_KEY ?? process.env.LITELLM_MASTER_KEY
         const apiKey = configuredKey ?? envKey
         const customHeaders = readCustomHeaders(options)
-        const { routing, reasoningEfforts, interleavedField } =
+        const { routing, reasoningEfforts, interleavedField, filter } =
           readDiscoveryOptions(options)
 
         // Resolve base URL.
@@ -276,60 +410,51 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
         // Discover models with a timeout that actually cancels the fetches.
         const controller = new AbortController()
         const work = async (signal: AbortSignal) => {
-          // Repeat invocation (opencode re-runs the config hook several
-          // times, often against a fresh config object): reuse the cached
-          // discovery result instead of hitting the proxy again.
-          const cached = discoveredModelCache.get(baseURL!)
-          if (cached) {
-            let injected = 0
-            for (const [id, entry] of cached) {
-              if (!models[id]) {
-                models[id] = entry
-                injected++
-              }
+          let discovery = rawDiscoveryCache.get(baseURL!)
+
+          if (!discovery) {
+            if (!(await checkLiteLLMHealth(baseURL!, apiKey, customHeaders, signal))) {
+              console.warn(
+                `[opencode-litellm] LiteLLM appears offline or unauthorized for provider "${providerId}" at ${baseURL}`,
+              )
+              return
             }
-            console.log(
-              `[opencode-litellm] Merged ${cached.size} cached models for provider "${providerId}" from ${baseURL} (${injected} added)`,
-            )
-            return
+
+            // `/v1/models` omits `mode` and capability metadata for
+            // database-defined models, so fetch `/v1/model/info` alongside
+            // it. The info call is best-effort: without it, classification
+            // falls back to id heuristics.
+            const [modelsResult, infoResult] = await Promise.allSettled([
+              discoverLiteLLMModels(baseURL!, apiKey, customHeaders, signal),
+              discoverLiteLLMModelInfo(baseURL!, apiKey, customHeaders, signal),
+            ])
+
+            if (modelsResult.status === 'rejected') {
+              const error = modelsResult.reason
+              console.warn(
+                `[opencode-litellm] Model discovery failed for provider "${providerId}":`,
+                error instanceof Error ? error.message : String(error),
+              )
+              return
+            }
+
+            const discovered = modelsResult.value
+            let infoByName: Map<string, LiteLLMModelInfo> | null = null
+            if (infoResult.status === 'fulfilled') {
+              infoByName = infoResult.value
+            } else {
+              const reason = infoResult.reason
+              console.warn(
+                `[opencode-litellm] /v1/model/info unavailable for provider "${providerId}"; non-chat filtering and reasoning flags fall back to id heuristics:`,
+                reason instanceof Error ? reason.message : String(reason),
+              )
+            }
+
+            discovery = { discovered, infoByName }
+            rawDiscoveryCache.set(baseURL!, discovery)
           }
 
-          if (!(await checkLiteLLMHealth(baseURL!, apiKey, customHeaders, signal))) {
-            console.warn(
-              `[opencode-litellm] LiteLLM appears offline or unauthorized for provider "${providerId}" at ${baseURL}`,
-            )
-            return
-          }
-
-          // `/v1/models` omits `mode` and capability metadata for
-          // database-defined models, so fetch `/v1/model/info` alongside
-          // it. The info call is best-effort: without it, classification
-          // falls back to id heuristics.
-          const [modelsResult, infoResult] = await Promise.allSettled([
-            discoverLiteLLMModels(baseURL!, apiKey, customHeaders, signal),
-            discoverLiteLLMModelInfo(baseURL!, apiKey, customHeaders, signal),
-          ])
-
-          if (modelsResult.status === 'rejected') {
-            const error = modelsResult.reason
-            console.warn(
-              `[opencode-litellm] Model discovery failed for provider "${providerId}":`,
-              error instanceof Error ? error.message : String(error),
-            )
-            return
-          }
-
-          const discovered = modelsResult.value
-          let infoByName: Map<string, LiteLLMModelInfo> | null = null
-          if (infoResult.status === 'fulfilled') {
-            infoByName = infoResult.value
-          } else {
-            const reason = infoResult.reason
-            console.warn(
-              `[opencode-litellm] /v1/model/info unavailable for provider "${providerId}"; non-chat filtering and reasoning flags fall back to id heuristics:`,
-              reason instanceof Error ? reason.message : String(reason),
-            )
-          }
+          const { discovered, infoByName } = discovery
 
           if (discovered.length === 0) {
             console.warn(
@@ -339,10 +464,12 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
           }
 
           const api = { id: providerId, url: `${baseURL}/v1`, npm: defaultNpm }
-          const built = new Map<string, Record<string, unknown>>()
           let skipped = 0
+          let filteredOut = 0
           let wildcards = 0
+          let injected = 0
           const unmatched: string[] = []
+
           for (const model of discovered) {
             // Wildcard entries (`deepseek/*`) are access rules, not
             // callable models — invoking one sends a literal `*` upstream.
@@ -350,23 +477,76 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
               wildcards++
               continue
             }
-            // Don't overwrite user-curated entries.
-            if (models[model.id]) continue
             const info = infoByName?.get(model.id)
             if (infoByName && !info) unmatched.push(model.id)
-            const enriched = info ? enrichModel(model, info) : model
-            const modelV2 = buildModelV2(enriched, {
-              providerID: providerId,
-              api,
-              transport: pickTransport(enriched, routing),
-              reasoningEfforts,
-              interleavedField,
-            })
-            if (!modelV2) {
-              skipped++
+
+            // Apply provider filter rules (include/exclude/upstreamProvider)
+            if (!matchesModelFilter(model, info, filter)) {
+              filteredOut++
               continue
             }
-            built.set(model.id, toConfigModel(modelV2, defaultNpm))
+
+            // Determine target provider: either auto-categorized child or the current provider
+            let targetProviderId = providerId
+            let targetProvider = actualProvider
+            let targetDefaultNpm = defaultNpm
+
+            if (filter.autoCategories) {
+              const cat = resolveModelCategory(model, info, providerId)
+              targetProviderId = cat.id
+
+              if (!providers[targetProviderId]) {
+                const baseName =
+                  typeof actualProvider.name === 'string' && actualProvider.name
+                    ? actualProvider.name
+                    : 'LiteLLM'
+                providers[targetProviderId] = {
+                  npm: defaultNpm,
+                  name: `${cat.label} · ${baseName}`,
+                  options: {
+                    ...providerOptions,
+                    autoCategories: false,
+                    autoCategorize: false,
+                  },
+                  models: {},
+                }
+              }
+
+              targetProvider = providers[targetProviderId]
+              targetDefaultNpm =
+                typeof targetProvider.npm === 'string' && targetProvider.npm
+                  ? targetProvider.npm
+                  : defaultNpm
+            }
+
+            if (!Array.isArray(targetProvider.models) && typeof targetProvider.models === 'object' && targetProvider.models !== null) {
+              const targetModels = targetProvider.models as Record<string, unknown>
+              // Don't overwrite user-curated entries.
+              if (targetModels[model.id]) continue
+
+              const enriched = info ? enrichModel(model, info) : model
+              const modelV2 = buildModelV2(enriched, {
+                providerID: targetProviderId,
+                api: { id: targetProviderId, url: `${baseURL}/v1`, npm: targetDefaultNpm },
+                transport: pickTransport(enriched, routing),
+                reasoningEfforts,
+                interleavedField,
+              })
+              if (!modelV2) {
+                skipped++
+                continue
+              }
+
+              targetModels[model.id] = toConfigModel(modelV2, targetDefaultNpm)
+              injected++
+
+              // If config.model was set to litellm/<model.id>, redirect it to targetProviderId/<model.id>
+              if (typeof config.model === 'string') {
+                if (config.model === `${providerId}/${model.id}`) {
+                  config.model = `${targetProviderId}/${model.id}`
+                }
+              }
+            }
           }
 
           if (unmatched.length > 0) {
@@ -377,12 +557,17 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
             )
           }
 
-          for (const [id, entry] of built) models[id] = entry
-          discoveredModelCache.set(baseURL!, built)
+          // If auto-categorization moved all models out of the parent provider and
+          // no manual models exist, remove the empty parent provider
+          if (filter.autoCategories && Object.keys(models).length === 0) {
+            delete providers[providerId]
+          }
 
           console.log(
             `[opencode-litellm] Discovered ${discovered.length} models for provider "${providerId}" from ${baseURL} ` +
-              `(${built.size} added` +
+              `(${injected} added` +
+              (filter.autoCategories ? ', auto-categorized' : '') +
+              (filteredOut > 0 ? `, ${filteredOut} filtered out` : '') +
               (skipped > 0 ? `, ${skipped} non-chat hidden` : '') +
               (wildcards > 0 ? `, ${wildcards} wildcard ignored` : '') +
               ')',

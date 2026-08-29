@@ -14,6 +14,9 @@ export interface LiteLLMModel {
    * provider (e.g. "openai", "anthropic", "bedrock") here.
    */
   litellm_provider?: string
+  /** Custom grouping/category tag configured on LiteLLM model_info. */
+  group?: string
+  category?: string
   /**
    * Optional capability metadata. Present on `/v1/models` only for some
    * deployments; reliably available via `/v1/model/info` and merged onto
@@ -60,6 +63,13 @@ export interface LiteLLMModelInfo {
   db_model?: boolean
   /** Alias LiteLLM assigns to the model; mirrors the `/v1/models` id. */
   key?: string
+  /** The upstream provider name reported by LiteLLM (e.g. "openai", "openrouter", "anthropic"). */
+  litellm_provider?: string
+  /** Custom grouping/category name configured in LiteLLM config.yaml model_info. */
+  group?: string
+  category?: string
+  provider_name?: string
+  provider?: string
   mode?: string
   max_tokens?: number
   max_input_tokens?: number
@@ -183,4 +193,43 @@ export interface LiteLLMOptions {
    * Set to `false` to disable interleaved entirely.
    */
   interleavedField?: string | false
+  /**
+   * Automatically split discovered models into separate categorized providers
+   * in the OpenCode picker based on model_info metadata (group/category/provider),
+   * upstream provider name, or model ID prefix.
+   *
+   * When true (default), separate provider blocks (e.g. `litellm-local`, `litellm-openrouter`)
+   * are synthesized automatically at runtime.
+   */
+  autoCategories?: boolean
+  /**
+   * Alias for `autoCategories`.
+   */
+  autoCategorize?: boolean
+  /**
+   * Filter models to include in this provider by matching their model ID.
+   * Accepts a regex pattern string (e.g. `"-local$"`, `"-antigravity$"`)
+   * or a plain substring.
+   * Alias: `include`.
+   */
+  filter?: string
+  /**
+   * Alias for `filter`.
+   */
+  include?: string
+  /**
+   * Filter models to exclude from this provider by matching their model ID.
+   * Accepts a regex pattern string (e.g. `"-web$"`) or a plain substring.
+   */
+  exclude?: string
+  /**
+   * Filter models by the upstream `litellm_provider` reported in `/v1/model/info`
+   * (e.g. `"openrouter"`, `"openai"`, `"anthropic"`).
+   * Alias: `upstreamProvider`.
+   */
+  litellmProvider?: string | string[]
+  /**
+   * Alias for `litellmProvider`.
+   */
+  upstreamProvider?: string | string[]
 }

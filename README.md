@@ -51,6 +51,10 @@ On top of upstream v0.7.0 it adds:
 - **Noisy-discovery fix** — upstream re-queried `/v1/models` on every
   config-hook invocation; here the discovered entries are cached per baseURL
   so repeated hooks merge from cache instead of hammering the proxy.
+- **Provider categorization & filtering** — split a single LiteLLM gateway into
+  multiple clean categories in the OpenCode picker (e.g. Local, OpenRouter, Google)
+  using `filter`/`include`, `exclude`, and `upstreamProvider`/`litellmProvider`
+  options on each provider block.
 
 The changes here were written with heavy AI assistance and then reviewed,
 tested, and validated by me (the maintainer of this fork) before publishing.
